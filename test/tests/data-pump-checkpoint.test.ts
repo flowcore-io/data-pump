@@ -802,3 +802,120 @@ describe("contiguous checkpoint frontier", () => {
     ])
   })
 })
+
+describe("opt-in durable terminal handoff", () => {
+  async function fixture(
+    handler: (events: FlowcoreEvent[], context: { signal: AbortSignal; reason: string }) => Promise<void>,
+    timeoutMs = 200,
+  ) {
+    const events = [event(0), event(1), event(2)]
+    let persisted: FlowcoreDataPumpState = { timeBucket: events[0]!.timeBucket }
+    const writes: FlowcoreDataPumpState[] = []
+    const source = new ExclusiveResumeSource(events)
+    const pump = FlowcoreDataPump.create(
+      {
+        auth: AUTH,
+        dataSource: DATA_SOURCE,
+        stateManager: {
+          getState: () => persisted,
+          setState: (state) => {
+            persisted = { ...state }
+            writes.push(persisted)
+          },
+        },
+        bufferSize: 3,
+        maxRedeliveryCount: 0,
+        achknowledgeTimeoutMs: 40,
+        notifier: { type: "poller", intervalMs: 60_000 },
+        noTranslation: true,
+        terminalHandoff: { handler, timeoutMs },
+      },
+      source,
+    )
+    pumps.push(pump)
+    await pump.start(() => {})
+    await waitUntil(() => pump.getSnapshot()?.bufferDepth === 3, "buffer did not fill")
+    return { pump, events, writes, state: () => persisted }
+  }
+
+  it("awaits explicit handoff, blocks late ACK and later completion, then advances the contiguous prefix", async () => {
+    const barrier = deferred()
+    let calls = 0
+    const f = await fixture(async () => {
+      calls++
+      await barrier.promise
+    })
+    await f.pump.reserve(3)
+    const failed = f.pump.fail([f.events[0]!.eventId])
+    await waitUntil(() => calls === 1, "handoff not called")
+    await f.pump.acknowledge(f.events.map((e) => e.eventId))
+    expect(f.writes).toEqual([])
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(calls).toBe(1)
+    expect(f.writes).toEqual([])
+    barrier.resolve()
+    await failed
+    expect(f.state().eventId).toBe(f.events[2]!.eventId)
+  })
+
+  it("gates retry exhaustion on the same durable handler", async () => {
+    const barrier = deferred()
+    let calls = 0
+    const f = await fixture(async () => {
+      calls++
+      await barrier.promise
+    })
+    await f.pump.reserve(3)
+    await waitUntil(() => calls === 1, "exhaustion handoff not called")
+    expect(f.writes).toEqual([])
+    barrier.resolve()
+    await waitUntil(() => f.state().eventId === f.events[2]!.eventId, "no progress after durable handoff")
+  })
+
+  for (const mode of ["rejection", "timeout", "accepted-response-lost"] as const) {
+    it(`fails closed and replays after ${mode}`, async () => {
+      let calls = 0
+      const f = await fixture(async () => {
+        calls++
+        if (mode === "rejection") throw new Error("capture rejected")
+        await new Promise<void>(() => {})
+      }, 30)
+      await f.pump.reserve(3)
+      await expect(f.pump.fail([f.events[0]!.eventId])).rejects.toThrow()
+      expect(calls).toBe(1)
+      expect(f.writes).toEqual([])
+      expect(f.pump.isRunning).toBe(false)
+      const replay = await startPump(
+        f.events,
+        { getState: f.state, setState: () => {} },
+        new ExclusiveResumeSource(f.events),
+      )
+      expect((await replay.reserve(3)).map((e) => e.eventId)).toEqual(f.events.map((e) => e.eventId))
+    })
+  }
+
+  it("stop aborts pending handoff promptly and late success cannot complete a restarted same-ID item", async () => {
+    const barrier = deferred()
+    let signal: AbortSignal | undefined
+    const f = await fixture(async (_events, context) => {
+      signal = context.signal
+      await barrier.promise
+    })
+    await f.pump.reserve(3)
+    const failed = f.pump.fail([f.events[0]!.eventId]).catch(() => {})
+    await waitUntil(() => !!signal, "handoff not called")
+    f.pump.stop()
+    expect(signal?.aborted).toBe(true)
+    await failed
+    const replay = await startPump(
+      f.events,
+      { getState: f.state, setState: () => {} },
+      new ExclusiveResumeSource(f.events),
+    )
+    await replay.reserve(3)
+    barrier.resolve()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(f.writes).toEqual([])
+    expect(replay.getSnapshot()?.checkpointQueueDepth).toBe(3)
+  })
+})

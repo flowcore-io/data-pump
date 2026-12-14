@@ -986,3 +986,31 @@ A timeout does not cancel an already-running worker. Its late acknowledgement is
 ignored by the expired tracker; a source retry may duplicate an external side
 effect. Increasing the deadline reduces premature timeouts but does not provide
 exactly-once delivery or eliminate the need for idempotent consumers.
+
+### Opt-in durable terminal handoff
+
+`terminalHandoff: { timeoutMs, handler }` is separate from the legacy notification
+hooks (`onFinalyFailed` and `processor.failedHandler`). In this mode both explicit
+`fail()` and retry exhaustion call the durable handler. Resolution must mean
+confirmed durable quarantine of every supplied source event. Notification hooks
+are not called in this mode; existing consumers without the option are unchanged.
+
+Pending items retain their original source identity and occupy the bounded fetch
+window. A later ACK cannot advance the contiguous checkpoint beyond them. A late
+ACK of a terminal-pending item is ignored. The handler receives an AbortSignal
+and `explicit-fail` / `retry-exhausted` reason. Rejection or a deadline stops the
+pump and reports an error to the start callback; no in-process handoff retry or
+source completion occurs. Restart from the persisted checkpoint to recover after
+the dependency is restored. Do not reset or force a checkpoint.
+
+`timeoutMs` must be an integer from 1 to 300000. Handlers must honor cancellation,
+bound their own payloads/transports and avoid detached background work. `stop()`
+aborts pending handoffs immediately; it does not promise to drain remote side
+effects. A forced crash, accepted request with a lost response, or checkpoint
+write failure can replay already accepted work. Delivery and quarantine are at
+least once; envelope IDs must remain distinct from stable original source IDs.
+A checkpoint store write already in flight cannot be revoked by stop. Only
+completed items may have reached that write; caller-supplied stores must preserve
+single-writer ownership and durable ordered writes. Await ACK/fail promises. A
+checkpoint-store rejection stops a durable-mode pump rather than silently
+continuing. This does not repair historical cursors or authorize replay.
