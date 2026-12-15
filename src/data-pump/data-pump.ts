@@ -483,6 +483,19 @@ export class FlowcoreDataPump {
     this.notifyEventWaiters(!isRestart)
   }
 
+  /** Stop admission, abort terminal capture, and settle already admitted checkpoint writes.
+   * This does not claim to cancel accepted remote work or complete pending sources.
+   * The application owns its transport/processor tasks and an outer shutdown deadline.
+   * A failed checkpoint write rejects; an unresolved write remains bounded by that deadline.
+   */
+  public async stopAndWait(): Promise<void> {
+    const terminalTasks = this.buffer.flatMap((item) => (item.terminalTask ? [item.terminalTask] : []))
+    this.stop()
+    // stop() aborts these tasks; their sources intentionally remain unfinished.
+    await Promise.allSettled(terminalTasks)
+    await this.checkpointWriteTail
+  }
+
   private updateState(state?: FlowcoreDataPumpState): Promise<void> | void {
     const stateManager = this.stateManager
     const generation = this.processLoopGeneration

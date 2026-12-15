@@ -1021,3 +1021,7 @@ an unavailable bucket or a read-only checkpoint manager fails startup before
 consumption; there is no native-now/history fallback. Choose an authorized fixed
 initial boundary for a new lane, preserve it until a durable cursor exists and
 never replace missing or expired state with now to restore throughput.
+
+### Awaitable durable shutdown
+
+Applications using terminalHandoff can call `await pump.stopAndWait()` after withdrawing readiness/admission. It stops fetching/reservations, aborts pending terminal captures, settles those cancellations, and awaits already admitted checkpoint writes. Checkpoint-store rejection propagates. It never completes aborted input or cancels already accepted remote work. Applications still own in-flight intended-output tasks and an outer bounded shutdown deadline; a hanging state store must lead to bounded process failure and restart from actual persisted state. Existing synchronous stop() behavior remains compatible.

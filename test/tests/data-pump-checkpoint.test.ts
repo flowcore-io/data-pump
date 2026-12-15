@@ -807,6 +807,7 @@ describe("opt-in durable terminal handoff", () => {
   async function fixture(
     handler: (events: FlowcoreEvent[], context: { signal: AbortSignal; reason: string }) => Promise<void>,
     timeoutMs = 200,
+    beforeWrite?: (state: FlowcoreDataPumpState) => Promise<void>,
   ) {
     const events = [event(0), event(1), event(2)]
     let persisted: FlowcoreDataPumpState = { timeBucket: events[0]!.timeBucket }
@@ -818,7 +819,8 @@ describe("opt-in durable terminal handoff", () => {
         dataSource: DATA_SOURCE,
         stateManager: {
           getState: () => persisted,
-          setState: (state) => {
+          setState: async (state) => {
+            await beforeWrite?.(state)
             persisted = { ...state }
             writes.push(persisted)
           },
@@ -918,6 +920,58 @@ describe("opt-in durable terminal handoff", () => {
     expect(f.writes).toEqual([])
     expect(replay.getSnapshot()?.checkpointQueueDepth).toBe(3)
   })
+  it("awaitable stop aborts pending capture without checkpointing it", async () => {
+    let signal: AbortSignal | undefined
+    const f = await fixture(async (_events, context) => {
+      signal = context.signal
+      await new Promise<void>(() => {})
+    })
+    await f.pump.reserve(3)
+    const failed = f.pump.fail([f.events[0]!.eventId]).catch(() => {})
+    await waitUntil(() => !!signal, "handoff not called")
+    await f.pump.stopAndWait()
+    await failed
+    expect(signal?.aborted).toBe(true)
+    expect(f.writes).toEqual([])
+  })
+
+  for (const rejects of [false, true]) {
+    it(`awaitable stop settles an admitted checkpoint write (rejects=${rejects})`, async () => {
+      const gate = deferred()
+      let entered = false
+      const f = await fixture(
+        async () => {},
+        200,
+        async () => {
+          entered = true
+          await gate.promise
+          if (rejects) throw new Error("synthetic checkpoint failure")
+        },
+      )
+      await f.pump.reserve(3)
+      const ack = f.pump.acknowledge([f.events[0]!.eventId]).catch(() => {})
+      await waitUntil(() => entered, "checkpoint did not start")
+      let settled = false
+      try {
+        const stopped = f.pump.stopAndWait().finally(() => {
+          settled = true
+        })
+        // Attach the rejection handler before releasing the write.
+        const outcome = stopped.then(
+          () => "ok",
+          () => "error",
+        )
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        expect(settled).toBe(false)
+        gate.resolve()
+        expect(await outcome).toBe(rejects ? "error" : "ok")
+        expect(f.writes).toHaveLength(rejects ? 0 : 1)
+      } finally {
+        gate.resolve()
+        await ack
+      }
+    })
+  }
 })
 
 describe("durable startup boundary", () => {
