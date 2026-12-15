@@ -11,6 +11,13 @@
 
 * Report checkpoint-queue depth in pump pulses and `flowcore_data_pump_checkpoint_queue_depth_gauge` so bounded gap backpressure is distinguishable from an idle buffer.
 
+## [0.26.0](https://github.com/flowcore-io/data-pump/compare/v0.25.0...v0.26.0) (2026-12-15)
+
+
+### Features
+
+* add opt-in read lag for late event visibility ([#111](https://github.com/flowcore-io/data-pump/issues/111)) ([ee13c8a](https://github.com/flowcore-io/data-pump/commit/ee13c8a958a1ac8eb0b1314faa427fbd55ec0b44))
+
 ## [0.25.0](https://github.com/flowcore-io/data-pump/compare/v0.24.0...v0.25.0) (2026-11-05)
 
 
