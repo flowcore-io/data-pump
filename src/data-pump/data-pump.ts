@@ -313,7 +313,10 @@ export class FlowcoreDataPump {
       this.terminalFailureCallback = undefined
       const currentState = await this.stateManager.getState()
       if (this.startupToken !== token) return
-      const strict = this.stateManager.requireExactResumeBucket === true
+      if (this.options.terminalHandoff && !this.stateManager.setState) {
+        throw new Error("Durable terminal handoff requires a writable checkpoint manager")
+      }
+      const strict = this.options.terminalHandoff !== undefined || this.stateManager.requireExactResumeBucket === true
       if (strict && !currentState) throw new Error("Required resume bucket state is absent")
       const timeBucket = currentState
         ? await this.dataSource.getClosestTimeBucket(currentState.timeBucket)

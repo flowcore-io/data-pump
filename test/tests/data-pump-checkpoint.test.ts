@@ -919,3 +919,37 @@ describe("opt-in durable terminal handoff", () => {
     expect(replay.getSnapshot()?.checkpointQueueDepth).toBe(3)
   })
 })
+
+describe("durable startup boundary", () => {
+  for (const invalid of ["missing-state", "missing-writer", "unavailable-bucket"] as const) {
+    it(`rejects ${invalid} before consuming instead of falling back to now`, async () => {
+      const events = [event(0)]
+      let reads = 0
+      class Source extends OnePageSource {
+        override getClosestTimeBucket(bucket?: string): Promise<string> {
+          return Promise.resolve(invalid === "unavailable-bucket" ? "20260924120000" : (bucket ?? "20260923120000"))
+        }
+        override getEvents(): Promise<EventListOutput> {
+          reads++
+          return super.getEvents()
+        }
+      }
+      const pump = FlowcoreDataPump.create(
+        {
+          auth: AUTH,
+          dataSource: DATA_SOURCE,
+          stateManager: {
+            getState: () => (invalid === "missing-state" ? null : { timeBucket: events[0]!.timeBucket }),
+            setState: invalid === "missing-writer" ? undefined : () => {},
+          },
+          terminalHandoff: { timeoutMs: 100, handler: async () => {} },
+          notifier: { type: "poller", intervalMs: 60000 },
+        },
+        new Source(events),
+      )
+      pumps.push(pump)
+      await expect(pump.start(() => {})).rejects.toThrow()
+      expect(reads).toBe(0)
+    })
+  }
+})

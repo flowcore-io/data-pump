@@ -1014,3 +1014,10 @@ completed items may have reached that write; caller-supplied stores must preserv
 single-writer ownership and durable ordered writes. Await ACK/fail promises. A
 checkpoint-store rejection stops a durable-mode pump rather than silently
 continuing. This does not repair historical cursors or authorize replay.
+
+Durable mode also requires a non-null explicit resume state and a writable state
+manager. Its exact resume bucket must still be available. Missing initial state,
+an unavailable bucket or a read-only checkpoint manager fails startup before
+consumption; there is no native-now/history fallback. Choose an authorized fixed
+initial boundary for a new lane, preserve it until a durable cursor exists and
+never replace missing or expired state with now to restore throughput.
