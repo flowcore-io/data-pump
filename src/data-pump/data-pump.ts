@@ -17,6 +17,54 @@ import type {
 
 const textEncoder = new TextEncoder()
 
+function resolveReadLag(lag: FlowcoreDataPumpOptions["readLagMs"]) {
+  if (lag === "auto") return { readLagMs: 1000, automaticReadLag: true }
+  if (typeof lag === "object") {
+    if (
+      lag === null ||
+      Array.isArray(lag) ||
+      Object.keys(lag).length !== 2 ||
+      !Object.hasOwn(lag, "mode") ||
+      !Object.hasOwn(lag, "maxMs") ||
+      lag.mode !== "auto" ||
+      !Number.isSafeInteger(lag.maxMs) ||
+      lag.maxMs < 1 ||
+      lag.maxMs > 3_600_000
+    ) {
+      throw new RangeError('Automatic readLagMs requires exactly mode "auto" and an integer maxMs from 1 to 3600000')
+    }
+    return { readLagMs: lag.maxMs, automaticReadLag: true }
+  }
+  if (lag !== undefined && (!Number.isSafeInteger(lag) || lag < 0 || lag > 3_600_000)) {
+    throw new RangeError("readLagMs must be an Automatic setting or an integer between 0 and 3600000")
+  }
+  return { readLagMs: lag ?? 0, automaticReadLag: false }
+}
+
+// Use the original request time for admission, but count time spent fetching
+// toward the wait. Clock skew must never schedule a timer longer than maxMs.
+function automaticWait(timestamp: number, maxMs: number) {
+  return Math.min(maxMs, Math.max(0, timestamp + maxMs - Date.now()))
+}
+
+// Event Source pages are ascending. Check just the tail on historical pages,
+// then binary search a mixed page without parsing every deferred UUID.
+function beforeCutoff(page: FlowcoreEvent[], cutoff: number, inclusive = false): FlowcoreEvent[] {
+  const recent = (i: number) => {
+    const time = TimeUuid.fromString(page[i].eventId).getDate().getTime()
+    return inclusive ? time > cutoff : time >= cutoff
+  }
+  let end = page.length - 1
+  if (end < 0 || !recent(end)) return page
+  let start = 0
+  while (start < end) {
+    const mid = Math.floor((start + end) / 2)
+    if (recent(mid)) end = mid
+    else start = mid + 1
+  }
+  return page.slice(0, start)
+}
+
 interface FlowcoreDataPumpNotifierNatsOptions {
   type: "nats"
   servers: string[]
@@ -45,6 +93,8 @@ export interface FlowcoreDataPumpOptions {
   auth: FlowcoreDataPumpAuth
   dataSource: FlowcoreDataPumpDataSource
   stateManager: FlowcoreDataPumpStateManager
+  /** Defer and reread recent time UUIDs before advancing. Zero (default) disables the lag. */
+  readLagMs?: "auto" | number | { mode: "auto"; maxMs: number }
   bufferSize?: number
   maxRedeliveryCount?: number
   achknowledgeTimeoutMs?: number
@@ -77,6 +127,8 @@ export interface FlowcoreDataPumpOptions {
 }
 
 interface FlowcoreDataPumpInnerOptions {
+  readLagMs: number
+  automaticReadLag: boolean
   bufferSize: number
   bufferThreshold: number
   maxRedeliveryCount: number
@@ -108,6 +160,10 @@ interface FlowcoreDataPumpBufferStats {
 }
 
 export class FlowcoreDataPump {
+  /** Runtime capability for consumers that must reject unsupported lag requests. */
+  public static readonly supportsReadLag = true
+  public static readonly supportsAutoReadLagMax = true
+
   private nextCursor?: string
   private running = false
   private startupToken?: symbol
@@ -130,6 +186,7 @@ export class FlowcoreDataPump {
   private bufferState: FlowcoreDataPumpState
   private stopAtState?: FlowcoreDataPumpState
   private isLive = false
+  private readLagUntilMs?: number
   private finallyFailedHandler?: (events: FlowcoreEvent[]) => Promise<void> | void
   private pulseEmitter?: PulseEmitter
   private startedAt = 0
@@ -185,6 +242,7 @@ export class FlowcoreDataPump {
       timeBucket: this.bufferState.timeBucket,
       eventId: this.bufferState.eventId,
       isLive: this.isLive,
+      ...(this.readLagUntilMs !== undefined && { readLagUntilMs: this.readLagUntilMs }),
       paused: this.paused,
       bufferDepth: this.buffer.length,
       bufferReserved: this.bufferReservedCount,
@@ -198,6 +256,7 @@ export class FlowcoreDataPump {
   }
 
   public static create(options: FlowcoreDataPumpOptions, dataSourceOverride?: FlowcoreDataSource): FlowcoreDataPump {
+    const { readLagMs, automaticReadLag } = resolveReadLag(options.readLagMs)
     if ("apiKey" in options.auth && !options.auth.apiKeyId) {
       const parts = options.auth.apiKey.split("_")
       if (parts.length !== 3 || parts[0] !== "fc") {
@@ -230,6 +289,8 @@ export class FlowcoreDataPump {
       notifier,
       options.stateManager,
       {
+        readLagMs,
+        automaticReadLag,
         bufferSize: options.bufferSize ?? 1000,
         bufferThreshold: Math.ceil((options.bufferSize ?? 1000) * 0.1),
         maxRedeliveryCount: options.maxRedeliveryCount ?? 3,
@@ -273,6 +334,16 @@ export class FlowcoreDataPump {
     return pump
   }
 
+  // The bucket index can lag the first write of an hour. Don't jump over
+  // the hour containing the cutoff, or rewind a newer explicit start.
+  private resumeBucket(requested: string | undefined, indexed: string | null): string {
+    const fallback = indexed ?? format(startOfHour(utc(new Date())), "yyyyMMddHH0000")
+    if (!requested || !this.options.readLagMs) return fallback
+    const cutoffHour = format(startOfHour(utc(new Date(Date.now() - this.options.readLagMs))), "yyyyMMddHH0000")
+    if (requested >= cutoffHour) return requested
+    return fallback > cutoffHour ? cutoffHour : fallback
+  }
+
   public async start(callback?: (error?: Error) => void): Promise<void> {
     if (this.running || this.startupToken) {
       throw new Error("Data pump already running or starting")
@@ -294,19 +365,17 @@ export class FlowcoreDataPump {
       let stopAtState: FlowcoreDataPumpState | undefined
       if (this.options.stopAt) {
         const stopAt = this.options.stopAt
-        const stopBucket = await this.dataSource.getClosestTimeBucket(
-          format(startOfHour(utc(stopAt)), "yyyyMMddHH0000"),
-          true,
-        )
+        const stopHour = format(startOfHour(utc(stopAt)), "yyyyMMddHH0000")
+        const stopBucket = await this.dataSource.getClosestTimeBucket(stopHour, true)
         if (this.startupToken !== token) return
         stopAtState = {
-          timeBucket: stopBucket ?? format(startOfHour(utc(new Date())), "yyyyMMddHH0000"),
+          timeBucket: this.resumeBucket(stopHour, stopBucket),
           eventId: TimeUuid.fromDate(stopAt).toString(),
         }
       }
       // No activation, cursor mutation, metrics or pulse until every await is fenced.
       this.bufferState = {
-        timeBucket: timeBucket ?? format(startOfHour(utc(new Date())), "yyyyMMddHH0000"),
+        timeBucket: this.resumeBucket(currentState?.timeBucket, timeBucket),
         eventId: currentState ? currentState.eventId : TimeUuid.now().toString(),
       }
       this.stopAtState = stopAtState
@@ -433,6 +502,7 @@ export class FlowcoreDataPump {
     this.resetBufferStats()
     this.updateMetricsGauges(true)
     this.pulseEmitter?.stop()
+    this.readLagUntilMs = undefined
     this.abortController?.abort()
     this.waiterBufferThreshold?.()
     this.notifyEventWaiters(!isRestart)
@@ -450,8 +520,36 @@ export class FlowcoreDataPump {
     return write
   }
 
+  private async waitForReadLag(ms: number): Promise<void> {
+    if (ms <= 0) return
+    const controller = (this.abortController = new AbortController())
+    this.readLagUntilMs = Date.now() + ms
+    try {
+      await this.replayObserver.observeIdle(
+        "no_events",
+        () =>
+          new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, ms)
+            controller.signal.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(timer)
+                resolve()
+              },
+              { once: true },
+            )
+          }),
+      )
+    } finally {
+      if (this.abortController === controller) this.readLagUntilMs = undefined
+    }
+  }
+
   private async loop(): Promise<void> {
+    const { readLagMs, automaticReadLag } = this.options
+    const generation = this.processLoopGeneration
     do {
+      if (generation !== this.processLoopGeneration) break
       this.ensureProcessLoop()
       // Completed events after an unfinished gap stay in the checkpoint queue until
       // the gap closes. Count them against the fetch window so arbitrary out-of-order
@@ -466,7 +564,11 @@ export class FlowcoreDataPump {
 
       this.logger?.debug(`fetching ${amountToFetch} events from ${this.bufferState.timeBucket}(${this.nextCursor})`)
 
-      const { events, nextCursor } = await this.replayObserver.observeFetch(() =>
+      // Capture before the request. Rows that age into the window while the response
+      // is in flight still need a fresh read. Keep the entire cutoff millisecond together.
+      const readAt = readLagMs ? Date.now() : 0
+      const cutoff = readAt - readLagMs
+      const { events: page, nextCursor } = await this.replayObserver.observeFetch(() =>
         this.dataSource.getEvents(
           this.bufferState,
           amountToFetch,
@@ -476,27 +578,57 @@ export class FlowcoreDataPump {
         ),
       )
 
-      if (!this.running) {
+      if (!this.running || generation !== this.processLoopGeneration) {
         break
       }
 
-      this.logger?.debug(`fetched ${events.length} events`)
+      this.logger?.debug(`fetched ${page.length} events`)
+
+      const events = readLagMs ? beforeCutoff(page, cutoff, automaticReadLag) : page
+      const deferred = events.length < page.length
 
       this.pulledCount += events.length
       this.mainLoopRestartAttempts = 0
       this.addEventsToBuffer(events)
-      this.nextCursor = nextCursor
+      // A full page's continuation points *past* the withheld rows. Resume
+      // exclusively after the last admitted ID instead, even across pages.
+      this.nextCursor = deferred ? undefined : nextCursor
       this.updateMetricsGauges()
 
       events.length && this.notifyEventWaiters()
 
       this.bufferState.eventId = events[events.length - 1]?.eventId ?? this.bufferState.eventId
 
+      if (deferred) {
+        // Coalesce arrivals. Preserve the normal live cooldown on short pages
+        // with progress and throttle retries for IDs ahead of our clock.
+        const newest = TimeUuid.fromString(page[page.length - 1].eventId)
+          .getDate()
+          .getTime()
+        if (automaticReadLag) {
+          await this.waitForReadLag(automaticWait(newest, readLagMs))
+        } else {
+          const cooldown = readLagMs < 1000 && events.length > 0 && !nextCursor ? 1000 : 0
+          const remaining = newest + readLagMs + 1 - Date.now()
+          await this.waitForReadLag(newest > readAt ? 1000 : Math.max(cooldown, remaining))
+        }
+        continue
+      }
+
       if (
         this.stopAtState?.timeBucket &&
         this.bufferState.timeBucket >= this.stopAtState.timeBucket &&
         !events.length
       ) {
+        if (readLagMs && this.stopAtState.eventId) {
+          const stopTime = TimeUuid.fromString(this.stopAtState.eventId).getDate().getTime()
+          if (automaticReadLag ? stopTime > cutoff : stopTime >= cutoff) {
+            await this.waitForReadLag(
+              automaticReadLag ? automaticWait(stopTime, readLagMs) : Math.min(1000, stopTime - cutoff + 1),
+            )
+            continue
+          }
+        }
         this.logger?.info("Stopping at stopAt state")
         await this.waitForBufferEmpty()
         this.stop()
@@ -504,15 +636,42 @@ export class FlowcoreDataPump {
       }
 
       if (!this.nextCursor) {
-        const timeBucket = await this.dataSource.getNextTimeBucket(this.bufferState.timeBucket)
-        if (!this.running) {
+        const indexed = await this.dataSource.getNextTimeBucket(this.bufferState.timeBucket)
+        if (!this.running || generation !== this.processLoopGeneration) {
           break
+        }
+        // Ignore a future indexed bucket until its hour. Otherwise it can turn
+        // an idle source into a poller that wakes every readLagMs.
+        const currentHour = format(startOfHour(utc(new Date())), "yyyyMMddHH0000")
+        const timeBucket = readLagMs && indexed && indexed > currentHour ? null : indexed
+        const targetBucket = timeBucket ?? currentHour
+        if (readLagMs && targetBucket > this.bufferState.timeBucket) {
+          // Even an empty page cannot close the hour until a read starts after
+          // its last possible event has aged out. The bucket index can be ahead.
+          const cutoffHour = format(startOfHour(utc(new Date(cutoff))), "yyyyMMddHH0000")
+          if (this.bufferState.timeBucket >= cutoffHour) {
+            const bucket = this.bufferState.timeBucket
+            const endOfBucket = Date.UTC(
+              +bucket.slice(0, 4),
+              +bucket.slice(4, 6) - 1,
+              +bucket.slice(6, 8),
+              +bucket.slice(8, 10) + 1,
+            )
+            await this.waitForReadLag(
+              automaticReadLag ? automaticWait(endOfBucket, readLagMs) : endOfBucket + readLagMs - Date.now(),
+            )
+            continue
+          }
+          if (targetBucket > cutoffHour) {
+            this.bufferState.timeBucket = cutoffHour
+            continue
+          }
         }
         if (timeBucket) {
           this.bufferState.timeBucket = timeBucket
         } else {
           const previousTimeBucket = this.bufferState.timeBucket
-          this.bufferState.timeBucket = format(startOfHour(utc(new Date())), "yyyyMMddHH0000")
+          this.bufferState.timeBucket = targetBucket
           if (previousTimeBucket === this.bufferState.timeBucket && !events.length) {
             this.isLive = true
             this.logger?.debug("Going live...")
@@ -531,9 +690,10 @@ export class FlowcoreDataPump {
     if (this.restartTo) {
       try {
         await this.dataSource.getTimeBuckets(true)
-        this.restartTo.timeBucket =
-          (await this.dataSource.getClosestTimeBucket(this.restartTo.timeBucket)) ??
-          format(startOfHour(utc(new Date())), "yyyyMMddHH0000")
+        this.restartTo.timeBucket = this.resumeBucket(
+          this.restartTo.timeBucket,
+          await this.dataSource.getClosestTimeBucket(this.restartTo.timeBucket),
+        )
         this.nextCursor = undefined
         this.bufferState = this.restartTo
         this.restartTo = undefined
