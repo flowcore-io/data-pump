@@ -215,6 +215,93 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve }
 }
 
+describe("bounded completion checkpoint drain", () => {
+  for (const completionMode of ["callback", "promise"] as const) {
+    for (const rejectWrite of [false, true]) {
+      it(`${completionMode} completion waits for the final store and ${rejectWrite ? "propagates rejection" : "persists the tail"}`, async () => {
+        const events = Array.from({ length: 10 }, (_, index) => event(index))
+        const finalWriteStarted = deferred()
+        const finalWriteRelease = deferred()
+        const emptyFetchReturned = deferred()
+        const failure = new Error("synthetic final checkpoint rejected")
+        let persisted: FlowcoreDataPumpState = { timeBucket: events[0]!.timeBucket }
+        let completed = false
+        let completionError: unknown
+        let checkpointAtCompletion: FlowcoreDataPumpState | undefined
+        class GatedStopSource extends FiniteStopSource {
+          override async getEvents(): Promise<EventListOutput> {
+            if (this.calls > 0) {
+              await finalWriteStarted.promise
+              emptyFetchReturned.resolve()
+            }
+            return super.getEvents()
+          }
+        }
+        const pump = FlowcoreDataPump.create(
+          {
+            auth: AUTH,
+            dataSource: DATA_SOURCE,
+            stateManager: {
+              getState: () => persisted,
+              setState: async (state) => {
+                if (state.eventId === events[9]!.eventId) {
+                  finalWriteStarted.resolve()
+                  await finalWriteRelease.promise
+                  if (rejectWrite) throw failure
+                }
+                persisted = { ...state }
+              },
+            },
+            bufferSize: 10,
+            stopAt: new Date(events[9]!.validTime),
+            maxRedeliveryCount: 0,
+            achknowledgeTimeoutMs: 60_000,
+            terminalHandoff: { timeoutMs: 1000, handler: async () => {} },
+            notifier: { type: "poller", intervalMs: 60_000 },
+            noTranslation: true,
+          },
+          new GatedStopSource(events),
+        )
+        pumps.push(pump)
+        const complete = (error?: unknown) => {
+          completed = true
+          completionError = error
+          checkpointAtCompletion = { ...persisted }
+        }
+        const started =
+          completionMode === "callback" ? pump.start(complete) : pump.start().then(() => complete(), complete)
+        try {
+          await waitUntil(() => pump.getSnapshot()?.bufferDepth === 10, "bounded pump did not fill")
+          for (let index = 0; index < 9; index++) {
+            const batch = await pump.reserve(1)
+            await pump.acknowledge(batch.map((item) => item.eventId))
+          }
+          const final = await pump.reserve(1)
+          const acknowledged = pump.acknowledge(final.map((item) => item.eventId)).then(
+            () => undefined,
+            (error) => error,
+          )
+          await emptyFetchReturned.promise
+          await new Promise((resolve) => setTimeout(resolve, 5))
+          expect(completed).toBe(false)
+          expect(persisted.eventId).toBe(events[8]!.eventId)
+          finalWriteRelease.resolve()
+          const ackError = await acknowledged
+          await waitUntil(() => completed, "bounded completion did not settle")
+          await started
+          expect(completionError).toBe(rejectWrite ? failure : undefined)
+          expect(ackError).toBe(rejectWrite ? failure : undefined)
+          expect(checkpointAtCompletion?.eventId).toBe(events[rejectWrite ? 8 : 9]!.eventId)
+          expect(pump.isRunning).toBe(false)
+        } finally {
+          finalWriteRelease.resolve()
+          await pump.stopAndWait().catch(() => {})
+        }
+      })
+    }
+  }
+})
+
 async function waitUntil(condition: () => boolean, message: string): Promise<void> {
   for (let attempt = 0; attempt < 1_000; attempt++) {
     if (condition()) return

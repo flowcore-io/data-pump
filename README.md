@@ -1025,3 +1025,5 @@ never replace missing or expired state with now to restore throughput.
 ### Awaitable durable shutdown
 
 Applications using terminalHandoff can call `await pump.stopAndWait()` after withdrawing readiness/admission. It stops fetching/reservations, aborts pending terminal captures, settles those cancellations, and awaits already admitted checkpoint writes. Checkpoint-store rejection propagates. It never completes aborted input or cancels already accepted remote work. Applications still own in-flight intended-output tasks and an outer bounded shutdown deadline; a hanging state store must lead to bounded process failure and restart from actual persisted state. Existing synchronous stop() behavior remains compatible.
+
+Normal `stopAt` completion also awaits the final admitted checkpoint write before stopping or notifying the completion callback. An empty delivery buffer alone does not prove that the state store has persisted the tail. A rejected final write is reported through the callback or the awaited `start()` promise; callers must treat that failure as incomplete processing.

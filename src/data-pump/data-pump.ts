@@ -568,6 +568,10 @@ export class FlowcoreDataPump {
       ) {
         this.logger?.info("Stopping at stopAt state")
         await this.waitForBufferEmpty()
+        // ACK removes the final item before its asynchronous store settles.
+        // Keep this generation alive until that write finishes, and propagate
+        // failure before a completion callback can let the application exit.
+        await this.checkpointWriteTail
         this.stop()
         break
       }
