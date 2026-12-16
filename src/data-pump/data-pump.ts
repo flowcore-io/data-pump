@@ -90,6 +90,17 @@ type FlowcoreDataPumpNotifierOptions =
   | FlowcoreDataPumpNotifierPollerOptions
 
 export interface FlowcoreDataPumpOptions {
+  /** Opt-in durable gate. Rejection/timeout stops this pump without completing failed sources.
+   * Handler resolution must mean confirmed durable acceptance. No automatic handoff retry.
+   * stop() aborts the signal; ambiguous acceptance may be replayed at least once.
+   */
+  terminalHandoff?: {
+    timeoutMs: number
+    handler: (
+      events: FlowcoreEvent[],
+      context: { signal: AbortSignal; reason: "explicit-fail" | "retry-exhausted" },
+    ) => Promise<void>
+  }
   auth: FlowcoreDataPumpAuth
   dataSource: FlowcoreDataPumpDataSource
   stateManager: FlowcoreDataPumpStateManager
@@ -136,12 +147,14 @@ interface FlowcoreDataPumpInnerOptions {
   includeSensitiveData: boolean
   processor?: FlowcoreDataPumpProcessor
   stopAt?: Date
+  terminalHandoff?: FlowcoreDataPumpOptions["terminalHandoff"]
 }
 
 interface FlowcoreDataPumpBufferItem {
   event: FlowcoreEvent
   checkpointItem: FlowcoreDataPumpCheckpointItem
-  status: "open" | "reserved"
+  status: "open" | "reserved" | "terminal"
+  terminalTask?: Promise<void>
   deliveryCount: number
   payloadSizeBytes: number
   eventSizeBytes?: number
@@ -160,6 +173,11 @@ interface FlowcoreDataPumpBufferStats {
 }
 
 export class FlowcoreDataPump {
+  /** Capability checked by consumers that require the durable opt-in contract. */
+  public static readonly durableTerminalHandoffVersion = 1
+  private terminalError?: Error
+  private terminalFailureCallback?: (error: Error) => void
+  private readonly terminalControllers = new Set<AbortController>()
   /** Runtime capability for consumers that must reject unsupported lag requests. */
   public static readonly supportsReadLag = true
   public static readonly supportsAutoReadLagMax = true
@@ -256,6 +274,14 @@ export class FlowcoreDataPump {
   }
 
   public static create(options: FlowcoreDataPumpOptions, dataSourceOverride?: FlowcoreDataSource): FlowcoreDataPump {
+    if (
+      options.terminalHandoff &&
+      (!Number.isInteger(options.terminalHandoff.timeoutMs) ||
+        options.terminalHandoff.timeoutMs < 1 ||
+        options.terminalHandoff.timeoutMs > 300_000)
+    ) {
+      throw new Error("terminalHandoff.timeoutMs must be an integer between 1 and 300000")
+    }
     const { readLagMs, automaticReadLag } = resolveReadLag(options.readLagMs)
     if ("apiKey" in options.auth && !options.auth.apiKeyId) {
       const parts = options.auth.apiKey.split("_")
@@ -298,6 +324,7 @@ export class FlowcoreDataPump {
         includeSensitiveData: options.includeSensitiveData ?? false,
         processor: options.processor,
         stopAt: options.stopAt,
+        terminalHandoff: options.terminalHandoff,
       },
       options.logger,
     )
@@ -351,9 +378,16 @@ export class FlowcoreDataPump {
     // Reserve synchronously. stop() invalidates this generation even before running.
     const token = (this.startupToken = Symbol("startup"))
     try {
+      if (this.options.terminalHandoff) await this.checkpointWriteTail.catch(() => {})
+      if (this.startupToken !== token) return
+      this.terminalError = undefined
+      this.terminalFailureCallback = undefined
       const currentState = await this.stateManager.getState()
       if (this.startupToken !== token) return
-      const strict = this.stateManager.requireExactResumeBucket === true
+      if (this.options.terminalHandoff && !this.stateManager.setState) {
+        throw new Error("Durable terminal handoff requires a writable checkpoint manager")
+      }
+      const strict = this.options.terminalHandoff !== undefined || this.stateManager.requireExactResumeBucket === true
       if (strict && !currentState) throw new Error("Required resume bucket state is absent")
       const timeBucket = currentState
         ? await this.dataSource.getClosestTimeBucket(currentState.timeBucket)
@@ -395,17 +429,26 @@ export class FlowcoreDataPump {
     }
 
     if (!callback) {
-      return this.loop()
+      await this.loop()
+      if (this.terminalError) throw this.terminalError
+      return
     }
 
-    this.startMainLoop(callback)
+    let notified = false
+    const complete = (error?: Error) => {
+      if (notified) return
+      notified = true
+      callback(error)
+    }
+    this.terminalFailureCallback = complete
+    this.startMainLoop(complete)
   }
 
   private startMainLoop(callback?: (error?: Error) => void): void {
     this.loop()
       .then(() => {
         this.mainLoopRestartAttempts = 0
-        callback?.()
+        callback?.(this.terminalError)
       })
       .catch((error) => {
         this.logger?.error("Error in fetch loop", { error })
@@ -488,6 +531,8 @@ export class FlowcoreDataPump {
   public stop(isRestart = false): void {
     this.startupToken = undefined
     this.running = false
+    for (const controller of this.terminalControllers) controller.abort()
+    this.terminalControllers.clear()
     this.processLoopGeneration++
     this.activeProcessLoopGeneration = undefined
     this.processLoopBackoffGeneration = undefined
@@ -499,6 +544,7 @@ export class FlowcoreDataPump {
     this.mainLoopRestartAttempts = 0
     this.buffer = []
     this.checkpointQueue = []
+    this.notifyBufferEmpty()
     this.resetBufferStats()
     this.updateMetricsGauges(true)
     this.pulseEmitter?.stop()
@@ -508,14 +554,38 @@ export class FlowcoreDataPump {
     this.notifyEventWaiters(!isRestart)
   }
 
+  /** Stop admission, abort terminal capture, and settle already admitted checkpoint writes.
+   * This does not claim to cancel accepted remote work or complete pending sources.
+   * The application owns its transport/processor tasks and an outer shutdown deadline.
+   * A failed checkpoint write rejects; an unresolved write remains bounded by that deadline.
+   */
+  public async stopAndWait(): Promise<void> {
+    const terminalTasks = this.buffer.flatMap((item) => (item.terminalTask ? [item.terminalTask] : []))
+    this.stop()
+    // stop() aborts these tasks; their sources intentionally remain unfinished.
+    await Promise.allSettled(terminalTasks)
+    await this.checkpointWriteTail
+  }
+
   private updateState(state?: FlowcoreDataPumpState): Promise<void> | void {
     const stateManager = this.stateManager
+    const generation = this.processLoopGeneration
     if (!stateManager.setState || !state) {
       return
     }
     const write = this.checkpointWriteTail
       .catch(() => {})
-      .then(() => this.replayObserver.observeCheckpoint(() => stateManager.setState!({ ...state })))
+      .then(() => {
+        if (!this.options.terminalHandoff)
+          return this.replayObserver.observeCheckpoint(() => stateManager.setState!({ ...state }))
+        if (!this.isCurrentProcessLoop(generation)) return
+        return Promise.resolve()
+          .then(() => this.replayObserver.observeCheckpoint(() => stateManager.setState!({ ...state })))
+          .catch((error) => {
+            if (this.isCurrentProcessLoop(generation)) this.stopAfterTerminalError(error)
+            throw error
+          })
+      })
     this.checkpointWriteTail = write
     return write
   }
@@ -630,7 +700,15 @@ export class FlowcoreDataPump {
           }
         }
         this.logger?.info("Stopping at stopAt state")
+        const completionGeneration = this.processLoopGeneration
         await this.waitForBufferEmpty()
+        if (this.terminalError) throw this.terminalError
+        if (!this.isCurrentProcessLoop(completionGeneration)) break
+        // ACK removes the final item before its asynchronous store settles.
+        // Keep this generation alive until that write finishes, and propagate
+        // failure before a completion callback can let the application exit.
+        await this.checkpointWriteTail
+        if (!this.isCurrentProcessLoop(completionGeneration)) break
         this.stop()
         break
       }
@@ -782,7 +860,7 @@ export class FlowcoreDataPump {
     const checkpoint = this.replayObserver.observeAcknowledgement(() => {
       const acknowledgedItems: FlowcoreDataPumpCheckpointItem[] = []
       this.buffer = this.buffer.filter((event) => {
-        if (eventIdSet.has(event.event.eventId)) {
+        if (event.status !== "terminal" && eventIdSet.has(event.event.eventId)) {
           this.incMetricsCounter("acknowledged", event.event.eventType, 1)
           this.acknowledgedCount++
           acknowledgedItems.push(event.checkpointItem)
@@ -814,6 +892,13 @@ export class FlowcoreDataPump {
       return
     }
     const eventIdSet = new Set(eventIds)
+    if (this.options.terminalHandoff) {
+      await this.handoffTerminalItems(
+        this.buffer.filter((item) => eventIdSet.has(item.event.eventId)),
+        "explicit-fail",
+      )
+      return
+    }
     const failedEvents: FlowcoreEvent[] = []
     const failedItems: FlowcoreDataPumpCheckpointItem[] = []
     this.buffer = this.buffer.filter((event) => {
@@ -838,6 +923,24 @@ export class FlowcoreDataPump {
 
   private async reOpen(eventIds: string[], deliveryId: string) {
     const eventIdSet = new Set(eventIds)
+    if (this.options.terminalHandoff) {
+      const expired = this.buffer.filter(
+        (item) => item.status === "reserved" && item.deliveryId === deliveryId && eventIdSet.has(item.event.eventId),
+      )
+      const terminal = expired.filter(
+        (item) => this.options.maxRedeliveryCount > -1 && item.deliveryCount > this.options.maxRedeliveryCount,
+      )
+      for (const item of expired) {
+        if (terminal.includes(item)) continue
+        item.status = "open"
+        item.deliveryId = undefined
+        this.updateReservedStats(item, -1)
+      }
+      this.notifyEventWaiters()
+      this.updateMetricsGauges()
+      await this.handoffTerminalItems(terminal, "retry-exhausted")
+      return
+    }
     const failedEvents: FlowcoreEvent[] = []
     const failedItems: FlowcoreDataPumpCheckpointItem[] = []
     const reopenedEvents: FlowcoreEvent[] = []
@@ -1021,6 +1124,81 @@ export class FlowcoreDataPump {
       checkpoint = completed.state
     }
     return checkpoint
+  }
+
+  private stopAfterTerminalError(error: unknown): void {
+    this.terminalError = error instanceof Error ? error : new Error("Durable terminal handoff failed")
+    this.restartTo = undefined
+    this.stop()
+    this.terminalFailureCallback?.(this.terminalError)
+  }
+
+  private async handoffTerminalItems(
+    items: FlowcoreDataPumpBufferItem[],
+    reason: "explicit-fail" | "retry-exhausted",
+  ): Promise<void> {
+    const existing = items.flatMap((item) => (item.terminalTask ? [item.terminalTask] : []))
+    const pending = items.filter((item) => item.status !== "terminal")
+    if (!pending.length) {
+      await Promise.all(existing)
+      return
+    }
+    const generation = this.processLoopGeneration
+    const controller = new AbortController()
+    this.terminalControllers.add(controller)
+    for (const item of pending) {
+      if (item.status === "reserved") this.updateReservedStats(item, -1)
+      item.status = "terminal"
+    }
+    // Defer invocation until every item owns its shared task. ACK/timeout re-entry
+    // cannot remove an item or start a second handoff while the gate is pending.
+    const task = Promise.resolve().then(async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let abort!: () => void
+      const interrupted = new Promise<never>((_resolve, reject) => {
+        abort = () => reject(new Error("Durable terminal handoff aborted"))
+        controller.signal.addEventListener("abort", abort, { once: true })
+        timer = setTimeout(() => controller.abort(), this.options.terminalHandoff!.timeoutMs)
+        if (controller.signal.aborted) abort()
+      })
+      try {
+        await Promise.race([
+          interrupted,
+          Promise.resolve().then(() => {
+            if (controller.signal.aborted) throw new Error("Durable terminal handoff aborted")
+            return this.options.terminalHandoff!.handler(
+              pending.map((item) => item.event),
+              { signal: controller.signal, reason },
+            )
+          }),
+        ])
+        if (!this.isCurrentProcessLoop(generation) || controller.signal.aborted)
+          throw new Error("Stale terminal handoff")
+        const completed = new Set(pending)
+        this.buffer = this.buffer.filter((item) => {
+          if (!completed.has(item)) return true
+          this.removeFromBufferStats(item)
+          this.incMetricsCounter("failed", item.event.eventType, 1)
+          this.failedCount++
+          return false
+        })
+        const checkpoint = this.completeCheckpointItems(pending.map((item) => item.checkpointItem))
+        await this.updateState(checkpoint)
+        if (this.checkpointQueue.length <= this.options.bufferSize - this.options.bufferThreshold)
+          this.waiterBufferThreshold?.()
+        this.notifyBufferEmpty()
+        this.updateMetricsGauges()
+      } catch (error) {
+        if (this.isCurrentProcessLoop(generation)) this.stopAfterTerminalError(error)
+        throw error
+      } finally {
+        clearTimeout(timer)
+        controller.signal.removeEventListener("abort", abort)
+        this.terminalControllers.delete(controller)
+      }
+    })
+    for (const item of pending) item.terminalTask = task
+    await Promise.all([...existing, task])
   }
 
   private async completeTerminalFailures(

@@ -215,6 +215,219 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve }
 }
 
+describe("bounded completion checkpoint drain", () => {
+  for (const mode of ["handler-reject", "handler-timeout", "checkpoint-reject"] as const) {
+    it(`settles awaited bounded completion after ${mode}`, async () => {
+      const events = [event(0)]
+      const emptyFetch = deferred()
+      const failure = new Error(`synthetic ${mode}`)
+      class EmptyStopSource extends FiniteStopSource {
+        override async getEvents(): Promise<EventListOutput> {
+          const page = await super.getEvents()
+          if (!page.events.length) emptyFetch.resolve()
+          return page
+        }
+      }
+      let completed = false
+      let completionError: unknown
+      const pump = FlowcoreDataPump.create(
+        {
+          auth: AUTH,
+          dataSource: DATA_SOURCE,
+          stateManager: {
+            getState: () => ({ timeBucket: events[0]!.timeBucket }),
+            setState: async () => {
+              throw failure
+            },
+          },
+          bufferSize: 10,
+          stopAt: new Date(events[0]!.validTime),
+          terminalHandoff: {
+            timeoutMs: 20,
+            handler: async () => {
+              if (mode === "handler-reject") throw failure
+              if (mode === "handler-timeout") await new Promise(() => {})
+            },
+          },
+          notifier: { type: "poller", intervalMs: 60_000 },
+          noTranslation: true,
+        },
+        new EmptyStopSource(events),
+      )
+      pumps.push(pump)
+      const started = pump.start().then(
+        () => {
+          completed = true
+        },
+        (error) => {
+          completed = true
+          completionError = error
+        },
+      )
+      try {
+        await emptyFetch.promise
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        const reserved = await pump.reserve(1)
+        const error = await pump.fail(reserved.map((item) => item.eventId)).then(
+          () => undefined,
+          (error) => error,
+        )
+        await waitUntil(() => completed, "terminal failure left bounded start pending")
+        await started
+        expect(error).toBeInstanceOf(Error)
+        expect(completionError).toBe(error)
+        if (mode !== "handler-timeout") expect(error).toBe(failure)
+        expect(pump.isRunning).toBe(false)
+      } finally {
+        await pump.stopAndWait().catch(() => {})
+      }
+    })
+  }
+
+  it("does not let an old bounded drain cancel a new startup", async () => {
+    const events = [event(0)]
+    const writeStarted = deferred()
+    const releaseWrite = deferred()
+    const emptyFetch = deferred()
+    let reads = 0
+    class RestartStopSource extends FiniteStopSource {
+      override async getEvents(): Promise<EventListOutput> {
+        if (this.calls >= 2) return new Promise(() => {})
+        if (this.calls === 1) {
+          await writeStarted.promise
+          emptyFetch.resolve()
+        }
+        return super.getEvents()
+      }
+    }
+    const pump = FlowcoreDataPump.create(
+      {
+        auth: AUTH,
+        dataSource: DATA_SOURCE,
+        stateManager: {
+          getState: () => {
+            reads++
+            return { timeBucket: events[0]!.timeBucket }
+          },
+          setState: async () => {
+            writeStarted.resolve()
+            await releaseWrite.promise
+          },
+        },
+        bufferSize: 10,
+        stopAt: new Date(events[0]!.validTime),
+        terminalHandoff: { timeoutMs: 1000, handler: async () => {} },
+        notifier: { type: "poller", intervalMs: 60_000 },
+        noTranslation: true,
+      },
+      new RestartStopSource(events),
+    )
+    pumps.push(pump)
+    try {
+      await pump.start(() => {})
+      const reserved = await pump.reserve(1)
+      const ack = pump.acknowledge(reserved.map((item) => item.eventId))
+      await emptyFetch.promise
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      pump.stop()
+      const restarted = pump.start(() => {})
+      releaseWrite.resolve()
+      await ack
+      await restarted
+      expect(reads).toBe(2)
+      expect(pump.isRunning).toBe(true)
+    } finally {
+      releaseWrite.resolve()
+      await pump.stopAndWait()
+    }
+  })
+
+  for (const completionMode of ["callback", "promise"] as const) {
+    for (const rejectWrite of [false, true]) {
+      it(`${completionMode} completion waits for the final store and ${rejectWrite ? "propagates rejection" : "persists the tail"}`, async () => {
+        const events = Array.from({ length: 10 }, (_, index) => event(index))
+        const finalWriteStarted = deferred()
+        const finalWriteRelease = deferred()
+        const emptyFetchReturned = deferred()
+        const failure = new Error("synthetic final checkpoint rejected")
+        let persisted: FlowcoreDataPumpState = { timeBucket: events[0]!.timeBucket }
+        let completed = false
+        let completionError: unknown
+        let checkpointAtCompletion: FlowcoreDataPumpState | undefined
+        class GatedStopSource extends FiniteStopSource {
+          override async getEvents(): Promise<EventListOutput> {
+            if (this.calls > 0) {
+              await finalWriteStarted.promise
+              emptyFetchReturned.resolve()
+            }
+            return super.getEvents()
+          }
+        }
+        const pump = FlowcoreDataPump.create(
+          {
+            auth: AUTH,
+            dataSource: DATA_SOURCE,
+            stateManager: {
+              getState: () => persisted,
+              setState: async (state) => {
+                if (state.eventId === events[9]!.eventId) {
+                  finalWriteStarted.resolve()
+                  await finalWriteRelease.promise
+                  if (rejectWrite) throw failure
+                }
+                persisted = { ...state }
+              },
+            },
+            bufferSize: 10,
+            stopAt: new Date(events[9]!.validTime),
+            maxRedeliveryCount: 0,
+            achknowledgeTimeoutMs: 60_000,
+            terminalHandoff: { timeoutMs: 1000, handler: async () => {} },
+            notifier: { type: "poller", intervalMs: 60_000 },
+            noTranslation: true,
+          },
+          new GatedStopSource(events),
+        )
+        pumps.push(pump)
+        const complete = (error?: unknown) => {
+          completed = true
+          completionError = error
+          checkpointAtCompletion = { ...persisted }
+        }
+        const started =
+          completionMode === "callback" ? pump.start(complete) : pump.start().then(() => complete(), complete)
+        try {
+          await waitUntil(() => pump.getSnapshot()?.bufferDepth === 10, "bounded pump did not fill")
+          for (let index = 0; index < 9; index++) {
+            const batch = await pump.reserve(1)
+            await pump.acknowledge(batch.map((item) => item.eventId))
+          }
+          const final = await pump.reserve(1)
+          const acknowledged = pump.acknowledge(final.map((item) => item.eventId)).then(
+            () => undefined,
+            (error) => error,
+          )
+          await emptyFetchReturned.promise
+          await new Promise((resolve) => setTimeout(resolve, 5))
+          expect(completed).toBe(false)
+          expect(persisted.eventId).toBe(events[8]!.eventId)
+          finalWriteRelease.resolve()
+          const ackError = await acknowledged
+          await waitUntil(() => completed, "bounded completion did not settle")
+          await started
+          expect(completionError).toBe(rejectWrite ? failure : undefined)
+          expect(ackError).toBe(rejectWrite ? failure : undefined)
+          expect(checkpointAtCompletion?.eventId).toBe(events[rejectWrite ? 8 : 9]!.eventId)
+          expect(pump.isRunning).toBe(false)
+        } finally {
+          finalWriteRelease.resolve()
+          await pump.stopAndWait().catch(() => {})
+        }
+      })
+    }
+  }
+})
+
 async function waitUntil(condition: () => boolean, message: string): Promise<void> {
   for (let attempt = 0; attempt < 1_000; attempt++) {
     if (condition()) return
@@ -801,4 +1014,209 @@ describe("contiguous checkpoint frontier", () => {
       { timeBucket: replayedEvent.timeBucket, eventId: replayedEvent.eventId },
     ])
   })
+})
+
+describe("opt-in durable terminal handoff", () => {
+  async function fixture(
+    handler: (events: FlowcoreEvent[], context: { signal: AbortSignal; reason: string }) => Promise<void>,
+    timeoutMs = 200,
+    beforeWrite?: (state: FlowcoreDataPumpState) => Promise<void>,
+  ) {
+    const events = [event(0), event(1), event(2)]
+    let persisted: FlowcoreDataPumpState = { timeBucket: events[0]!.timeBucket }
+    const writes: FlowcoreDataPumpState[] = []
+    const source = new ExclusiveResumeSource(events)
+    const pump = FlowcoreDataPump.create(
+      {
+        auth: AUTH,
+        dataSource: DATA_SOURCE,
+        stateManager: {
+          getState: () => persisted,
+          setState: async (state) => {
+            await beforeWrite?.(state)
+            persisted = { ...state }
+            writes.push(persisted)
+          },
+        },
+        bufferSize: 3,
+        maxRedeliveryCount: 0,
+        achknowledgeTimeoutMs: 40,
+        notifier: { type: "poller", intervalMs: 60_000 },
+        noTranslation: true,
+        terminalHandoff: { handler, timeoutMs },
+      },
+      source,
+    )
+    pumps.push(pump)
+    await pump.start(() => {})
+    await waitUntil(() => pump.getSnapshot()?.bufferDepth === 3, "buffer did not fill")
+    return { pump, events, writes, state: () => persisted }
+  }
+
+  it("awaits explicit handoff, blocks late ACK and later completion, then advances the contiguous prefix", async () => {
+    const barrier = deferred()
+    let calls = 0
+    const f = await fixture(async () => {
+      calls++
+      await barrier.promise
+    })
+    await f.pump.reserve(3)
+    const failed = f.pump.fail([f.events[0]!.eventId])
+    await waitUntil(() => calls === 1, "handoff not called")
+    await f.pump.acknowledge(f.events.map((e) => e.eventId))
+    expect(f.writes).toEqual([])
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(calls).toBe(1)
+    expect(f.writes).toEqual([])
+    barrier.resolve()
+    await failed
+    expect(f.state().eventId).toBe(f.events[2]!.eventId)
+  })
+
+  it("gates retry exhaustion on the same durable handler", async () => {
+    const barrier = deferred()
+    let calls = 0
+    const f = await fixture(async () => {
+      calls++
+      await barrier.promise
+    })
+    await f.pump.reserve(3)
+    await waitUntil(() => calls === 1, "exhaustion handoff not called")
+    expect(f.writes).toEqual([])
+    barrier.resolve()
+    await waitUntil(() => f.state().eventId === f.events[2]!.eventId, "no progress after durable handoff")
+  })
+
+  for (const mode of ["rejection", "timeout", "accepted-response-lost"] as const) {
+    it(`fails closed and replays after ${mode}`, async () => {
+      let calls = 0
+      const f = await fixture(async () => {
+        calls++
+        if (mode === "rejection") throw new Error("capture rejected")
+        await new Promise<void>(() => {})
+      }, 30)
+      await f.pump.reserve(3)
+      await expect(f.pump.fail([f.events[0]!.eventId])).rejects.toThrow()
+      expect(calls).toBe(1)
+      expect(f.writes).toEqual([])
+      expect(f.pump.isRunning).toBe(false)
+      const replay = await startPump(
+        f.events,
+        { getState: f.state, setState: () => {} },
+        new ExclusiveResumeSource(f.events),
+      )
+      expect((await replay.reserve(3)).map((e) => e.eventId)).toEqual(f.events.map((e) => e.eventId))
+    })
+  }
+
+  it("stop aborts pending handoff promptly and late success cannot complete a restarted same-ID item", async () => {
+    const barrier = deferred()
+    let signal: AbortSignal | undefined
+    const f = await fixture(async (_events, context) => {
+      signal = context.signal
+      await barrier.promise
+    })
+    await f.pump.reserve(3)
+    const failed = f.pump.fail([f.events[0]!.eventId]).catch(() => {})
+    await waitUntil(() => !!signal, "handoff not called")
+    f.pump.stop()
+    expect(signal?.aborted).toBe(true)
+    await failed
+    const replay = await startPump(
+      f.events,
+      { getState: f.state, setState: () => {} },
+      new ExclusiveResumeSource(f.events),
+    )
+    await replay.reserve(3)
+    barrier.resolve()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(f.writes).toEqual([])
+    expect(replay.getSnapshot()?.checkpointQueueDepth).toBe(3)
+  })
+  it("awaitable stop aborts pending capture without checkpointing it", async () => {
+    let signal: AbortSignal | undefined
+    const f = await fixture(async (_events, context) => {
+      signal = context.signal
+      await new Promise<void>(() => {})
+    })
+    await f.pump.reserve(3)
+    const failed = f.pump.fail([f.events[0]!.eventId]).catch(() => {})
+    await waitUntil(() => !!signal, "handoff not called")
+    await f.pump.stopAndWait()
+    await failed
+    expect(signal?.aborted).toBe(true)
+    expect(f.writes).toEqual([])
+  })
+
+  for (const rejects of [false, true]) {
+    it(`awaitable stop settles an admitted checkpoint write (rejects=${rejects})`, async () => {
+      const gate = deferred()
+      let entered = false
+      const f = await fixture(
+        async () => {},
+        200,
+        async () => {
+          entered = true
+          await gate.promise
+          if (rejects) throw new Error("synthetic checkpoint failure")
+        },
+      )
+      await f.pump.reserve(3)
+      const ack = f.pump.acknowledge([f.events[0]!.eventId]).catch(() => {})
+      await waitUntil(() => entered, "checkpoint did not start")
+      let settled = false
+      try {
+        const stopped = f.pump.stopAndWait().finally(() => {
+          settled = true
+        })
+        // Attach the rejection handler before releasing the write.
+        const outcome = stopped.then(
+          () => "ok",
+          () => "error",
+        )
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        expect(settled).toBe(false)
+        gate.resolve()
+        expect(await outcome).toBe(rejects ? "error" : "ok")
+        expect(f.writes).toHaveLength(rejects ? 0 : 1)
+      } finally {
+        gate.resolve()
+        await ack
+      }
+    })
+  }
+})
+
+describe("durable startup boundary", () => {
+  for (const invalid of ["missing-state", "missing-writer", "unavailable-bucket"] as const) {
+    it(`rejects ${invalid} before consuming instead of falling back to now`, async () => {
+      const events = [event(0)]
+      let reads = 0
+      class Source extends OnePageSource {
+        override getClosestTimeBucket(bucket?: string): Promise<string> {
+          return Promise.resolve(invalid === "unavailable-bucket" ? "20260924120000" : (bucket ?? "20260923120000"))
+        }
+        override getEvents(): Promise<EventListOutput> {
+          reads++
+          return super.getEvents()
+        }
+      }
+      const pump = FlowcoreDataPump.create(
+        {
+          auth: AUTH,
+          dataSource: DATA_SOURCE,
+          stateManager: {
+            getState: () => (invalid === "missing-state" ? null : { timeBucket: events[0]!.timeBucket }),
+            setState: invalid === "missing-writer" ? undefined : () => {},
+          },
+          terminalHandoff: { timeoutMs: 100, handler: async () => {} },
+          notifier: { type: "poller", intervalMs: 60000 },
+        },
+        new Source(events),
+      )
+      pumps.push(pump)
+      await expect(pump.start(() => {})).rejects.toThrow()
+      expect(reads).toBe(0)
+    })
+  }
 })

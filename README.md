@@ -1015,3 +1015,44 @@ A timeout does not cancel an already-running worker. Its late acknowledgement is
 ignored by the expired tracker; a source retry may duplicate an external side
 effect. Increasing the deadline reduces premature timeouts but does not provide
 exactly-once delivery or eliminate the need for idempotent consumers.
+
+### Opt-in durable terminal handoff
+
+`terminalHandoff: { timeoutMs, handler }` is separate from the legacy notification
+hooks (`onFinalyFailed` and `processor.failedHandler`). In this mode both explicit
+`fail()` and retry exhaustion call the durable handler. Resolution must mean
+confirmed durable quarantine of every supplied source event. Notification hooks
+are not called in this mode; existing consumers without the option are unchanged.
+
+Pending items retain their original source identity and occupy the bounded fetch
+window. A later ACK cannot advance the contiguous checkpoint beyond them. A late
+ACK of a terminal-pending item is ignored. The handler receives an AbortSignal
+and `explicit-fail` / `retry-exhausted` reason. Rejection or a deadline stops the
+pump and reports an error to the start callback; no in-process handoff retry or
+source completion occurs. Restart from the persisted checkpoint to recover after
+the dependency is restored. Do not reset or force a checkpoint.
+
+`timeoutMs` must be an integer from 1 to 300000. Handlers must honor cancellation,
+bound their own payloads/transports and avoid detached background work. `stop()`
+aborts pending handoffs immediately; it does not promise to drain remote side
+effects. A forced crash, accepted request with a lost response, or checkpoint
+write failure can replay already accepted work. Delivery and quarantine are at
+least once; envelope IDs must remain distinct from stable original source IDs.
+A checkpoint store write already in flight cannot be revoked by stop. Only
+completed items may have reached that write; caller-supplied stores must preserve
+single-writer ownership and durable ordered writes. Await ACK/fail promises. A
+checkpoint-store rejection stops a durable-mode pump rather than silently
+continuing. This does not repair historical cursors or authorize replay.
+
+Durable mode also requires a non-null explicit resume state and a writable state
+manager. Its exact resume bucket must still be available. Missing initial state,
+an unavailable bucket or a read-only checkpoint manager fails startup before
+consumption; there is no native-now/history fallback. Choose an authorized fixed
+initial boundary for a new lane, preserve it until a durable cursor exists and
+never replace missing or expired state with now to restore throughput.
+
+### Awaitable durable shutdown
+
+Applications using terminalHandoff can call `await pump.stopAndWait()` after withdrawing readiness/admission. It stops fetching/reservations, aborts pending terminal captures, settles those cancellations, and awaits already admitted checkpoint writes. Checkpoint-store rejection propagates. It never completes aborted input or cancels already accepted remote work. Applications still own in-flight intended-output tasks and an outer bounded shutdown deadline; a hanging state store must lead to bounded process failure and restart from actual persisted state. Existing synchronous stop() behavior remains compatible.
+
+Normal `stopAt` completion also awaits the final admitted checkpoint write before stopping or notifying the completion callback. An empty delivery buffer alone does not prove that the state store has persisted the tail. A rejected final write is reported through the callback or the awaited `start()` promise; callers must treat that failure as incomplete processing.
