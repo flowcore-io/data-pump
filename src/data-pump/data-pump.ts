@@ -544,6 +544,7 @@ export class FlowcoreDataPump {
     this.mainLoopRestartAttempts = 0
     this.buffer = []
     this.checkpointQueue = []
+    this.notifyBufferEmpty()
     this.resetBufferStats()
     this.updateMetricsGauges(true)
     this.pulseEmitter?.stop()
@@ -699,11 +700,15 @@ export class FlowcoreDataPump {
           }
         }
         this.logger?.info("Stopping at stopAt state")
+        const completionGeneration = this.processLoopGeneration
         await this.waitForBufferEmpty()
+        if (this.terminalError) throw this.terminalError
+        if (!this.isCurrentProcessLoop(completionGeneration)) break
         // ACK removes the final item before its asynchronous store settles.
         // Keep this generation alive until that write finishes, and propagate
         // failure before a completion callback can let the application exit.
         await this.checkpointWriteTail
+        if (!this.isCurrentProcessLoop(completionGeneration)) break
         this.stop()
         break
       }

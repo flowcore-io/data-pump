@@ -216,6 +216,132 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
 }
 
 describe("bounded completion checkpoint drain", () => {
+  for (const mode of ["handler-reject", "handler-timeout", "checkpoint-reject"] as const) {
+    it(`settles awaited bounded completion after ${mode}`, async () => {
+      const events = [event(0)]
+      const emptyFetch = deferred()
+      const failure = new Error(`synthetic ${mode}`)
+      class EmptyStopSource extends FiniteStopSource {
+        override async getEvents(): Promise<EventListOutput> {
+          const page = await super.getEvents()
+          if (!page.events.length) emptyFetch.resolve()
+          return page
+        }
+      }
+      let completed = false
+      let completionError: unknown
+      const pump = FlowcoreDataPump.create(
+        {
+          auth: AUTH,
+          dataSource: DATA_SOURCE,
+          stateManager: {
+            getState: () => ({ timeBucket: events[0]!.timeBucket }),
+            setState: async () => {
+              throw failure
+            },
+          },
+          bufferSize: 10,
+          stopAt: new Date(events[0]!.validTime),
+          terminalHandoff: {
+            timeoutMs: 20,
+            handler: async () => {
+              if (mode === "handler-reject") throw failure
+              if (mode === "handler-timeout") await new Promise(() => {})
+            },
+          },
+          notifier: { type: "poller", intervalMs: 60_000 },
+          noTranslation: true,
+        },
+        new EmptyStopSource(events),
+      )
+      pumps.push(pump)
+      const started = pump.start().then(
+        () => {
+          completed = true
+        },
+        (error) => {
+          completed = true
+          completionError = error
+        },
+      )
+      try {
+        await emptyFetch.promise
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        const reserved = await pump.reserve(1)
+        const error = await pump.fail(reserved.map((item) => item.eventId)).then(
+          () => undefined,
+          (error) => error,
+        )
+        await waitUntil(() => completed, "terminal failure left bounded start pending")
+        await started
+        expect(error).toBeInstanceOf(Error)
+        expect(completionError).toBe(error)
+        if (mode !== "handler-timeout") expect(error).toBe(failure)
+        expect(pump.isRunning).toBe(false)
+      } finally {
+        await pump.stopAndWait().catch(() => {})
+      }
+    })
+  }
+
+  it("does not let an old bounded drain cancel a new startup", async () => {
+    const events = [event(0)]
+    const writeStarted = deferred()
+    const releaseWrite = deferred()
+    const emptyFetch = deferred()
+    let reads = 0
+    class RestartStopSource extends FiniteStopSource {
+      override async getEvents(): Promise<EventListOutput> {
+        if (this.calls >= 2) return new Promise(() => {})
+        if (this.calls === 1) {
+          await writeStarted.promise
+          emptyFetch.resolve()
+        }
+        return super.getEvents()
+      }
+    }
+    const pump = FlowcoreDataPump.create(
+      {
+        auth: AUTH,
+        dataSource: DATA_SOURCE,
+        stateManager: {
+          getState: () => {
+            reads++
+            return { timeBucket: events[0]!.timeBucket }
+          },
+          setState: async () => {
+            writeStarted.resolve()
+            await releaseWrite.promise
+          },
+        },
+        bufferSize: 10,
+        stopAt: new Date(events[0]!.validTime),
+        terminalHandoff: { timeoutMs: 1000, handler: async () => {} },
+        notifier: { type: "poller", intervalMs: 60_000 },
+        noTranslation: true,
+      },
+      new RestartStopSource(events),
+    )
+    pumps.push(pump)
+    try {
+      await pump.start(() => {})
+      const reserved = await pump.reserve(1)
+      const ack = pump.acknowledge(reserved.map((item) => item.eventId))
+      await emptyFetch.promise
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      pump.stop()
+      const restarted = pump.start(() => {})
+      releaseWrite.resolve()
+      await ack
+      await restarted
+      expect(reads).toBe(2)
+      expect(pump.isRunning).toBe(true)
+    } finally {
+      releaseWrite.resolve()
+      await pump.stopAndWait()
+    }
+  })
+
   for (const completionMode of ["callback", "promise"] as const) {
     for (const rejectWrite of [false, true]) {
       it(`${completionMode} completion waits for the final store and ${rejectWrite ? "propagates rejection" : "persists the tail"}`, async () => {
