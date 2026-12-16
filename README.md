@@ -157,6 +157,34 @@ Two fundamental processing patterns:
 Returning `null` does not replay events from earlier in the current hour. Supply an explicit state for a backfill or when
 creating a projection from retained history.
 
+#### Late writes near the live cursor
+
+Set `readLagMs` on a pump or cluster to allow lower IDs time to become readable.
+
+- **Live** (omitted or `0`) adds no delay.
+- **Automatic** (`"auto"`) defaults to a 1,000 ms maximum. To change it, use `{ mode: "auto", maxMs: 250 }`.
+  Both keys are required. The maximum is a whole number from 1 to 3,600,000 ms.
+  If the newest ID on a page is already 200 ms old, a 250 ms maximum leaves 50 ms before the reread.
+  Automatic admits the entire cutoff millisecond at the exact age boundary.
+- **Custom** (a whole number from 1 to 3,600,000) requires IDs to be strictly older than the chosen age in ms.
+  Short pages with progress keep the usual live cooldown.
+
+The pump uses the time UUID, independent of payload timestamps, notification order and throughput.
+The Automatic maximum bounds each intentional wait. Network, scheduling and processing time can add latency.
+Choose a window based on measured write-to-read visibility and clock skew. Very small caps can increase read load.
+
+The pump keeps the older part of the page and rereads the recent part after waiting, starting after the last
+admitted ID. Even a full page cannot advance the cursor past a deferred row. The pump checks the previous hour
+again before moving on and waits for a recent `stopAt` boundary to age out. Historical pages outside the delay
+use normal pagination. Busy live sources trade extra reads and delivery latency for this protection. Future-dated
+IDs can delay progress until the reader's clock catches up.
+
+This requires ascending, complete pages with the same UUID tie ordering as the exclusive cursor. It preserves
+the existing checkpoint and retry rules. Keep handlers idempotent across retries and restarts. A row first
+visible behind an admitted ID can still be missed, including backdated writes and delays beyond the window.
+Reconcile older ranges against durable processing records when completeness matters. Enabling the delay does
+not rewind a saved checkpoint or change the start-from-now behavior of a null state.
+
 #### **Historical Mode**
 
 - **When**: `stateManager.getState()` returns `{ timeBucket, eventId }`
@@ -746,6 +774,7 @@ process.on("SIGTERM", async () => {
 | `auth`                  | `FlowcoreDataPumpAuth`            | **Required** | Authentication configuration (API key or Bearer token)                                                                                                                    |
 | `dataSource`            | `FlowcoreDataPumpDataSource`      | **Required** | Data source configuration (tenant, dataCore, flowType, eventTypes)                                                                                                        |
 | `stateManager`          | `FlowcoreDataPumpStateManager`    | **Required** | State persistence configuration                                                                                                                                           |
+| `readLagMs`             | `"auto" \| number \| object`      | `0`          | Automatic defaults to a 1,000 ms maximum. Set maxMs to override it. Use 0 for Live or positive whole milliseconds for Custom.                                             |
 | `bufferSize`            | `number`                          | `1000`       | Maximum events to buffer in memory                                                                                                                                        |
 | `maxRedeliveryCount`    | `number`                          | `3`          | Redeliveries after the initial attempt; `-1` disables the cap                                                                                                             |
 | `achknowledgeTimeoutMs` | `number`                          | `5000`       | Fixed timeout before an unresolved reservation reopens (spelling preserved by the public API)                                                                             |

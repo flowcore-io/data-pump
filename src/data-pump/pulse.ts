@@ -25,6 +25,8 @@ export interface PulseSnapshot {
   timeBucket: string
   eventId: string | undefined
   isLive: boolean
+  /** Local watchdog hint. The pulse sent to the control plane omits this deadline. */
+  readLagUntilMs?: number
   /** Delivery to the processor is paused. The pump is still fetching and alive. */
   paused: boolean
   bufferDepth: number
